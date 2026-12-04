@@ -102,7 +102,7 @@ services:
       # genau der gewollte Zustand ueberall ausser auf Produktion.
       #
       # BEWUSST NICHT IN docker-compose.staging.yml: Der Staging-Stack traegt
-      # einen anonymisierten Klon der Produktionsdaten. Mit diesen Zugangsdaten
+      # einen 1:1-Klon der Produktionsdaten. Mit diesen Zugangsdaten
       # wuerde sein Waechter echte, laufende Uebertragungen des Verbandskanals
       # beenden -- die Spiele darin sind dieselben.
       #
