@@ -325,8 +325,8 @@ Google-Cloud-Projekt des Verbands; das Refresh-Token entsteht einmal am
 Arbeitsplatz mit dem Bereich `youtube.force-ssl` und laeuft nicht ab, solange
 der Zugang nicht widerrufen wird.
 
-**Nicht auf Staging setzen.** Der Staging-Stack traegt einen anonymisierten
-Klon der Produktionsdaten -- mit diesen Zugangsdaten wuerde sein Waechter
+**Nicht auf Staging setzen.** Der Staging-Stack traegt einen 1:1-Klon der
+Produktionsdaten -- mit diesen Zugangsdaten wuerde sein Waechter
 echte, laufende Uebertragungen beenden. Ohne die Variablen meldet der Task,
 dass kein Zugang eingerichtet ist, und tut nichts.
 
@@ -491,8 +491,9 @@ ssh saisonmanager /opt/saisonmanager/saisonmanager-docker/scripts/staging-sync-u
 > `STAGING_USER_PASSWORD`; `demo_admin` bekommt abweichend
 > `STAGING_ADMIN_PASSWORD` (Vollzugriff nicht mit demselben Passwort wie die
 > Rollen-Testkonten). Beide Werte stehen in der gitignorierten `.env` und werden
-> von `staging-db-refresh.sh` an den Task durchgereicht; fehlen sie, greift der
-> Task-Default (`staging-password`). Diese Demo-Konten sind
+> von `staging-db-refresh.sh` an den Task durchgereicht. Beide sind Pflicht:
+> Der Task kennt keinen Standardwert mehr, und das Skript bricht ohne sie ab,
+> bevor es etwas verändert. Diese Demo-Konten sind
 > das einzige, das jeder Tester frei benutzen kann; echte Konten brauchen das
 > echte Passwort. Neue Demo-Konten werden in `db/staging_demo_users.json`
 > (API-Repo) gepflegt.

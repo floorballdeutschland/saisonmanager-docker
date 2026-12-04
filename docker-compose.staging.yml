@@ -93,7 +93,7 @@ services:
       # ── Externe Dienste neutralisiert ──────────────────────────────────
       PASSMEISTER_API_KEY: ""          # leer => sauber abgefangener Fehler
       # YouTube: ausdruecklich leer, nicht bloss weggelassen. Staging traegt
-      # einen anonymisierten Klon der Prod-Daten -- die Spiele darin sind
+      # einen 1:1-Klon der Prod-Daten -- die Spiele darin sind
       # dieselben, und mit echten Zugangsdaten wuerde der Waechter dieses
       # Stacks laufende Uebertragungen des Verbandskanals beenden. Leer statt
       # weggelassen aus demselben Grund wie bei Passmeister: Ein spaeteres
@@ -128,8 +128,9 @@ services:
       # ACLs koennen nicht nach Datenbank-Index einschraenken. Der
       # Staging-Container haette im selben Netz den Prod-Cache im Klartext
       # lesen koennen -- Ligatabellen, settings/current, Spielerstatistiken.
-      # Staging haelt bewusst einen ANONYMISIERTEN Klon; diese Grenze endete
-      # sonst an genau dieser Stelle.
+      # Staging haelt einen 1:1-Klon OHNE Anonymisierung (echte Namen,
+      # E-Mail-Adressen, Passwort-Hashes), der nur hinter Basic Auth liegt.
+      # Umso weniger darf er umgekehrt an die Prod-Daten herankommen.
       REDIS_URL: "redis://redis-staging:6379/0"
     # Wie im Basis-Stack (docker-compose.yml, den auch Produktion nutzt): 1024
     # weichen Dateideskriptoren reicht fuer einen Webserver nicht. Hier vor
