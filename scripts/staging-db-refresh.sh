@@ -44,7 +44,6 @@ PROD_API="saisonmanager_rails_api"
 STAGING_API="saisonmanager_rails_api_staging"
 STORAGE_DIR="/app/storage"
 DB="saisonmanager"
-DUMP="/tmp/sm_prod_dump_$(date +%Y%m%d_%H%M%S).sql.gz"
 ENV_FILE="$DOCKER_DIR/.env"
 
 # Passwörter der Demo-Konten (Schritt 4). Die Werte gehören NICHT ins Repo (es
@@ -72,8 +71,16 @@ for key in STAGING_USER_PASSWORD STAGING_ADMIN_PASSWORD; do
   fi
 done
 
-# Der Dump enthält echte personenbezogene Daten – bei JEDEM Abbruch löschen,
-# nicht nur im Erfolgsfall (set -e würde sonst den Dump auf der Platte lassen).
+# Der Dump enthält echte personenbezogene Daten (ein Volldump der Prod-DB).
+# mktemp legt ihn mit 0600 an; per Umleitung unter der Standard-Umask (auf dem
+# Server 0644) wäre er bis 12/2026 für jedes lokale Konto lesbar gewesen. Die
+# umask deckt zusätzlich alles ab, was dieses Skript sonst anlegt.
+umask 077
+DUMP="$(mktemp /tmp/sm_prod_dump_XXXXXX.sql.gz)"
+
+# Bei JEDEM Abbruch löschen, nicht nur im Erfolgsfall (set -e würde sonst den
+# Dump auf der Platte lassen). Direkt nach mktemp, damit es keinen Moment gibt,
+# in dem die Datei existiert, aber kein trap sie aufräumt.
 trap 'rm -f "$DUMP"' EXIT
 
 echo "==> 1/5  Prod-Dump erstellen ($DUMP)"

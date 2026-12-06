@@ -11,8 +11,22 @@ postgres/dumps/*
 *.pem
 README.pdf
 
-# Staging-Secret (SM_STAGING_SECRET_KEY_BASE) – nie einchecken
+# Staging-Secret (SM_STAGING_SECRET_KEY_BASE) und Demo-Passwoerter – nie
+# einchecken. Auch Varianten (.env.prod, .env.bak, ...); eine kuenftige
+# Beispieldatei bleibt erlaubt.
 .env
+.env*
+!.env.example
+
+# Dateien, die nur auf dem Server liegen (nginx/config/ ist dort nach
+# /etc/nginx/ gemountet) und im oeffentlichen Repo nie landen duerfen:
+# Prod-Einstiegspunkt, Basic-Auth-Dateien, Sicherungskopien, Prod-Compose.
+nginx/config/nginx.prod.conf
+nginx/config/.htpasswd
+nginx/config/htpasswd-staging
+nginx/config/*.bak*
+docker-compose.prod.yml*
+*.bak
 
 !.keep
 
