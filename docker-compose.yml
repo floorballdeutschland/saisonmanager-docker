@@ -65,7 +65,13 @@ services:
       - ./nginx/config:/etc/nginx/:ro
       - ./nginx/logs:/logs
       - ./saisonmanager-frontend:/saisonmanager-frontend
-    restart: unless-stopped
+    # always statt unless-stopped: Beim Server-Neustart am 06.12.2026 beendete
+    # sich nginx waehrend des Herunterfahrens selbst (Exit 0, kurz vor dem
+    # Docker-Daemon). Docker wertete das als gestoppt und startete ihn beim
+    # Hochfahren nicht wieder; alle anderen Container liefen, Prod und .dev
+    # waren trotzdem ~15 Minuten offline. always startet ihn bei jedem
+    # Daemon-Start, auch nach einem solchen Ende.
+    restart: always
     logging: *log-groesse
   rails-api:
     build:
