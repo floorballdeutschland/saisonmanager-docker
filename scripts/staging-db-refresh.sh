@@ -1,36 +1,46 @@
 #!/bin/bash
 set -euo pipefail
 
-# Staging-DB mit einem 1:1-Klon der Prod-DB neu befüllen.
+# Staging-DB mit einem PSEUDONYMISIERTEN Klon der Prod-DB neu befüllen.
 #
-# Es findet KEINE Anonymisierung mehr statt: Staging spiegelt Prod inkl. echter
-# Namen/E-Mails/Passwörter, damit sich Prod-User mit ihrem echten Konto einloggen
-# können. Geschützt wird das Zweitsystem ausschließlich durch Basic Auth + noindex;
-# ausgehende Mails fängt Mailpit ab (nichts erreicht echte Empfänger).
+# Seit 12/2026 landen auf Staging keine Klarnamen mehr: Nachnamen, Geburtstage
+# (Tag und Monat), Mailadressen, Schiri-Adressen, Telefonnummern und Freitexte
+# werden direkt nach dem Restore ersetzt, Dokumente durch Platzhalter. Was im
+# Einzelnen passiert, steht im API-Repo unter lib/staging/. Benutzerkonten
+# (users) bleiben unverändert; nach Schritt 4 sind das nur noch die
+# administrativen Konten (Admin/SBK/RSK/Ansetzer) und die Demo-Konten.
+# Geschützt bleibt das Zweitsystem zusätzlich durch Basic Auth + noindex;
+# ausgehende Mails fängt Mailpit ab.
 #
-# Auf Staging sollen nur die administrativen Konten (Admin/SBK/RSK/Ansetzer) als
-# echte Logins landen. Schritt 3 entfernt daher die reinen VM-/TM-/Schiedsrichter-
-# Konten (Datenminimierung). Da der Klon zudem echte Prod-Passwörter einspielt,
-# die man nicht kennt, legt Schritt 4 die kuratierten Demo-Konten (ein Login je
-# Rolle, bekanntes Passwort) neu an, damit sich beliebige Rollen testen lassen.
+# Da der Klon echte Prod-Passwörter einspielt, die man nicht kennt, legt
+# Schritt 5 die kuratierten Demo-Konten (ein Login je Rolle, bekanntes
+# Passwort) neu an, damit sich beliebige Rollen testen lassen.
 #
 # Ablauf:
 #   1. pg_dump aus dem Prod-Postgres (read-only auf Prod)
 #   2. Restore in den isolierten Staging-Postgres (überschreibt Staging-DB)
-#   3. Reine VM-/TM-/Schiedsrichter-Konten entfernen via Rails-Rake-Task
-#      (staging:prune_limited_users – im API-Repo definiert)
-#   4. Demo-/Test-Benutzer je Rolle anlegen via Rails-Rake-Task
-#      (staging:seed_demo_users – im API-Repo definiert); die Passwörter kommen
-#      aus der gitignorierten .env (siehe env_value unten)
-#   5. ActiveStorage-Dateien (Logos/Banner) von Prod nach Staging kopieren
-#      – der DB-Klon bringt nur die active_storage_blobs-/-attachments-Records
-#        mit, NICHT die Dateien auf der Platte. Ohne diesen Schritt zeigt die
-#        öffentliche Ansicht gebrochene Team-/Vereins-Logos (Blob-Path -> 404).
+#   3. Pseudonymisieren (staging:pseudonymize). Scheitert der Schritt, leert
+#      der EXIT-trap die Staging-DB, damit kein Klartext-Klon stehen bleibt.
+#   4. Reine VM-/TM-/Schiedsrichter-Konten entfernen
+#      (staging:prune_limited_users)
+#   5. Demo-/Test-Benutzer je Rolle anlegen (staging:seed_demo_users); die
+#      Passwörter kommen aus der gitignorierten .env (siehe env_value unten)
+#   6. Dateien: Staging-Storage leeren, nur Logos/Banner/Vorlagen von Prod
+#      kopieren (staging:storage_keep_list), für alle übrigen Dateien
+#      Platzhalter schreiben (staging:storage_placeholders). Anzahl und
+#      Prüfstatus der Lizenzdokumente bleiben so gleich, der Inhalt nicht.
+#   7. Staging-Redis leeren (Tabellen, Scorer usw. hielten sonst die alten
+#      Namen bis zu ihrem Ablauf)
+#
+# VORAUSSETZUNG: Die Tasks aus Schritt 3 und 6 kommen aus dem API-Repo. Der
+# Staging-Container muss einen Stand laufen haben, der sie kennt (seit
+# api#1039). Sonst bricht Schritt 3 ab und der trap leert die Staging-DB.
 #
 # Auf dem Prod-Server ausführen:
 #   /opt/saisonmanager/saisonmanager-docker/scripts/staging-db-refresh.sh
 #
-# ACHTUNG: Schritt 2 verwirft den aktuellen Staging-DB-Inhalt vollständig.
+# ACHTUNG: Schritt 2 verwirft den aktuellen Staging-DB-Inhalt vollständig,
+# Schritt 6 alle Dateien im Staging-Storage.
 
 DOCKER_DIR="/opt/saisonmanager/saisonmanager-docker"
 COMPOSE="docker compose \
@@ -42,6 +52,7 @@ PROD_PG="saisonmanager_postgres"
 STAGING_PG="saisonmanager_postgres_staging"
 PROD_API="saisonmanager_rails_api"
 STAGING_API="saisonmanager_rails_api_staging"
+STAGING_REDIS="saisonmanager_redis_staging"
 STORAGE_DIR="/app/storage"
 DB="saisonmanager"
 ENV_FILE="$DOCKER_DIR/.env"
@@ -77,40 +88,81 @@ done
 # umask deckt zusätzlich alles ab, was dieses Skript sonst anlegt.
 umask 077
 DUMP="$(mktemp /tmp/sm_prod_dump_XXXXXX.sql.gz)"
+KEEP_LIST="$(mktemp /tmp/sm_storage_keep_XXXXXX.txt)"
 
-# Bei JEDEM Abbruch löschen, nicht nur im Erfolgsfall (set -e würde sonst den
+# Zwischen Restore (Schritt 2) und Pseudonymisierung (Schritt 3) liegt auf
+# Staging ein Klartext-Klon. Endet das Skript in diesem Fenster (Fehler,
+# Abbruch, Strg-C), wird die Staging-DB geleert: lieber ein kaputtes .dev bis
+# zum nächsten Lauf als echte Daten ohne Pseudonymisierung.
+RESTORED=0
+PSEUDONYMIZED=0
+cleanup() {
+  rm -f "$DUMP" "$KEEP_LIST"
+  if [ "$RESTORED" = 1 ] && [ "$PSEUDONYMIZED" = 0 ]; then
+    echo "!!! Pseudonymisierung nicht abgeschlossen: Staging-DB wird geleert." >&2
+    docker exec "$STAGING_PG" psql -U "$DB" -d "$DB" -c \
+      "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" >&2 \
+      || echo "!!! Leeren fehlgeschlagen. Staging-DB SOFORT von Hand leeren." >&2
+  fi
+}
+
+# Bei JEDEM Abbruch aufräumen, nicht nur im Erfolgsfall (set -e würde sonst den
 # Dump auf der Platte lassen). Direkt nach mktemp, damit es keinen Moment gibt,
 # in dem die Datei existiert, aber kein trap sie aufräumt.
-trap 'rm -f "$DUMP"' EXIT
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
-echo "==> 1/5  Prod-Dump erstellen ($DUMP)"
+echo "==> 1/7  Prod-Dump erstellen ($DUMP)"
 docker exec "$PROD_PG" pg_dump -U "$DB" --no-owner --no-privileges --clean --if-exists "$DB" \
   | gzip > "$DUMP"
 
-echo "==> 2/5  Restore in Staging-Postgres"
+echo "==> 2/7  Restore in Staging-Postgres"
+RESTORED=1
 # Verbindungen kappen und DB frisch aufsetzen, dann Dump einspielen.
 docker exec "$STAGING_PG" psql -U "$DB" -d postgres -c \
   "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$DB' AND pid <> pg_backend_pid();" || true
 gunzip -c "$DUMP" | docker exec -i "$STAGING_PG" psql -v ON_ERROR_STOP=1 -U "$DB" -d "$DB"
 
-echo "==> 3/5  Reine VM-/TM-/Schiedsrichter-Konten entfernen"
+echo "==> 3/7  Pseudonymisieren"
+$COMPOSE run --rm -T -e RAILS_ENV=production rails-api-staging \
+  bundle exec rails staging:pseudonymize </dev/null
+PSEUDONYMIZED=1
+
+echo "==> 4/7  Reine VM-/TM-/Schiedsrichter-Konten entfernen"
 $COMPOSE run --rm -e RAILS_ENV=production rails-api-staging \
   bundle exec rails staging:prune_limited_users
 
-echo "==> 4/5  Demo-/Test-Benutzer je Rolle anlegen"
+echo "==> 5/7  Demo-/Test-Benutzer je Rolle anlegen"
 $COMPOSE run --rm -e RAILS_ENV=production \
   -e "STAGING_USER_PASSWORD=$STAGING_USER_PASSWORD" \
   -e "STAGING_ADMIN_PASSWORD=$STAGING_ADMIN_PASSWORD" \
   rails-api-staging \
   bundle exec rails staging:seed_demo_users
 
-echo "==> 5/5  ActiveStorage-Dateien Prod -> Staging kopieren"
-# Nur die Blob-Records stecken im DB-Dump; die tatsächlichen Dateien liegen bei
-# beiden Umgebungen als :local-Disk-Storage unter $STORAGE_DIR. Per tar-Stream
-# direkt zwischen den Containern kopieren (kein Zwischenspeicher auf der Platte).
-docker exec "$PROD_API" tar -C "$STORAGE_DIR" -cf - . \
+echo "==> 6/7  Dateien: Logos/Banner/Vorlagen kopieren, Rest als Platzhalter"
+# Der DB-Klon bringt nur die active_storage_blobs-/-attachments-Records mit,
+# nicht die Dateien. Beide Umgebungen speichern als :local-Disk unter
+# $STORAGE_DIR. Zuerst alles Alte weg: Bis 12/2026 lagen hier vollständige
+# Kopien aller Prod-Dokumente (Atteste, Scans).
+docker exec "$STAGING_API" sh -c "find '$STORAGE_DIR' -mindepth 1 -delete"
+# Die Liste kommt aus der (schon pseudonymisierten) Staging-DB; die Blob-Keys
+# sind dieselben wie auf Prod. Nur Zeilen mit "KEEP " zählen, Rails-Logzeilen
+# auf stdout fallen so heraus.
+$COMPOSE run --rm -T -e RAILS_ENV=production rails-api-staging \
+  bundle exec rails staging:storage_keep_list </dev/null \
+  | sed -n 's/^KEEP //p' > "$KEEP_LIST"
+echo "    Echte Dateien zu kopieren: $(wc -l < "$KEEP_LIST")"
+# --ignore-failed-read: Ein Blob, dessen Datei schon auf Prod fehlt, soll den
+# Lauf nicht abbrechen (er bekommt in Schritt 6 keinen Platzhalter, bleibt
+# also wie auf Prod ohne Datei).
+docker exec -i "$PROD_API" tar -C "$STORAGE_DIR" --ignore-failed-read -cf - -T - < "$KEEP_LIST" \
   | docker exec -i "$STAGING_API" tar -C "$STORAGE_DIR" -xf -
-echo "    Storage-Dateien kopiert: $(docker exec "$STAGING_API" sh -c "find $STORAGE_DIR -type f | wc -l")"
+$COMPOSE run --rm -T -e RAILS_ENV=production rails-api-staging \
+  bundle exec rails staging:storage_placeholders </dev/null
+echo "    Storage-Dateien auf Staging: $(docker exec "$STAGING_API" sh -c "find $STORAGE_DIR -type f | wc -l")"
 
-# Dump-Aufräumen übernimmt der EXIT-trap (oben).
-echo "Staging-DB als Prod-Klon neu befüllt, reine VM/TM/Schiri-Konten entfernt, Demo-User angelegt, Storage-Dateien synchronisiert."
+echo "==> 7/7  Staging-Cache leeren"
+docker exec "$STAGING_REDIS" redis-cli flushall
+
+# Dump- und Listen-Aufräumen übernimmt der EXIT-trap (oben).
+echo "Staging-DB als pseudonymisierter Prod-Klon neu befüllt, reine VM/TM/Schiri-Konten entfernt, Demo-User angelegt, Dateien ersetzt, Cache geleert."
