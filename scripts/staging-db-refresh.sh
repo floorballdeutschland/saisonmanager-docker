@@ -18,7 +18,9 @@ set -euo pipefail
 #
 # Ablauf:
 #   1. pg_dump aus dem Prod-Postgres (read-only auf Prod)
-#   2. Restore in den isolierten Staging-Postgres (überschreibt Staging-DB)
+#   2. Schema verwerfen, Restore in den isolierten Staging-Postgres,
+#      db:migrate (falls staging Prod voraus ist), alte Staging-Dateien und
+#      den Staging-Redis leeren
 #   3. Pseudonymisieren (staging:pseudonymize). Scheitert der Schritt, leert
 #      der EXIT-trap die Staging-DB, damit kein Klartext-Klon stehen bleibt.
 #   4. Reine VM-/TM-/Schiedsrichter-Konten entfernen
@@ -96,14 +98,27 @@ KEEP_LIST="$(mktemp /tmp/sm_storage_keep_XXXXXX.txt)"
 # zum nächsten Lauf als echte Daten ohne Pseudonymisierung.
 RESTORED=0
 PSEUDONYMIZED=0
+#
+# set +e und Leeren VOR jeder Ausgabe: Reißt die SSH-Verbindung ab, schlägt
+# schon ein echo auf stderr fehl, und mit set -e endete der trap genau dort,
+# ohne die DB zu leeren. Ausgaben daher alle mit "|| true".
+wipe_staging_db() {
+  docker exec "$STAGING_PG" psql -q -U "$DB" -d "$DB" -c \
+    "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" >/dev/null 2>&1
+}
 cleanup() {
+  set +e
   rm -f "$DUMP" "$KEEP_LIST"
   if [ "$RESTORED" = 1 ] && [ "$PSEUDONYMIZED" = 0 ]; then
-    echo "!!! Pseudonymisierung nicht abgeschlossen: Staging-DB wird geleert." >&2
-    docker exec "$STAGING_PG" psql -U "$DB" -d "$DB" -c \
-      "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" >&2 \
-      || echo "!!! Leeren fehlgeschlagen. Staging-DB SOFORT von Hand leeren." >&2
+    if wipe_staging_db; then
+      echo "!!! Pseudonymisierung nicht abgeschlossen: Staging-DB wurde geleert." >&2 || true
+    else
+      echo "!!! Pseudonymisierung nicht abgeschlossen UND Leeren fehlgeschlagen." \
+           "Staging-DB SOFORT von Hand leeren." >&2 || true
+    fi
   fi
+  # Der Cache kann Namen aus dem Klartext-Fenster halten (Schritt 2 bis 3).
+  docker exec "$STAGING_REDIS" redis-cli flushall >/dev/null 2>&1 || true
 }
 
 # Bei JEDEM Abbruch aufräumen, nicht nur im Erfolgsfall (set -e würde sonst den
@@ -111,17 +126,29 @@ cleanup() {
 # in dem die Datei existiert, aber kein trap sie aufräumt.
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+trap 'exit 129' HUP
 
 echo "==> 1/7  Prod-Dump erstellen ($DUMP)"
 docker exec "$PROD_PG" pg_dump -U "$DB" --no-owner --no-privileges --clean --if-exists "$DB" \
   | gzip > "$DUMP"
 
-echo "==> 2/7  Restore in Staging-Postgres"
+echo "==> 2/7  Restore in Staging-Postgres, alte Dateien und Cache leeren"
 RESTORED=1
-# Verbindungen kappen und DB frisch aufsetzen, dann Dump einspielen.
+# Verbindungen kappen, Schema komplett verwerfen (sonst blieben Tabellen, die
+# es nur auf Staging gibt, samt Inhalt aus dem letzten Klon stehen), dann
+# Dump einspielen.
 docker exec "$STAGING_PG" psql -U "$DB" -d postgres -c \
   "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$DB' AND pid <> pg_backend_pid();" || true
-gunzip -c "$DUMP" | docker exec -i "$STAGING_PG" psql -v ON_ERROR_STOP=1 -U "$DB" -d "$DB"
+wipe_staging_db
+gunzip -c "$DUMP" | docker exec -i "$STAGING_PG" psql -q -v ON_ERROR_STOP=1 -U "$DB" -d "$DB" >/dev/null
+# Ist staging der Produktion voraus, fehlen dem Klon dessen Migrationen.
+$COMPOSE run --rm -T -e RAILS_ENV=production rails-api-staging \
+  bundle exec rails db:migrate </dev/null
+# Alte Dateien sofort weg, nicht erst in Schritt 6: Bis 12/2026 lagen hier
+# vollständige Kopien aller Prod-Dokumente (Atteste, Scans), und scheitert ein
+# späterer Schritt, sollen sie nicht stehen bleiben.
+docker exec "$STAGING_API" sh -c "find '$STORAGE_DIR' -mindepth 1 -delete"
+docker exec "$STAGING_REDIS" redis-cli flushall
 
 echo "==> 3/7  Pseudonymisieren"
 $COMPOSE run --rm -T -e RAILS_ENV=production rails-api-staging \
@@ -129,22 +156,20 @@ $COMPOSE run --rm -T -e RAILS_ENV=production rails-api-staging \
 PSEUDONYMIZED=1
 
 echo "==> 4/7  Reine VM-/TM-/Schiedsrichter-Konten entfernen"
-$COMPOSE run --rm -e RAILS_ENV=production rails-api-staging \
-  bundle exec rails staging:prune_limited_users
+$COMPOSE run --rm -T -e RAILS_ENV=production rails-api-staging \
+  bundle exec rails staging:prune_limited_users </dev/null
 
 echo "==> 5/7  Demo-/Test-Benutzer je Rolle anlegen"
-$COMPOSE run --rm -e RAILS_ENV=production \
+$COMPOSE run --rm -T -e RAILS_ENV=production \
   -e "STAGING_USER_PASSWORD=$STAGING_USER_PASSWORD" \
   -e "STAGING_ADMIN_PASSWORD=$STAGING_ADMIN_PASSWORD" \
   rails-api-staging \
-  bundle exec rails staging:seed_demo_users
+  bundle exec rails staging:seed_demo_users </dev/null
 
 echo "==> 6/7  Dateien: Logos/Banner/Vorlagen kopieren, Rest als Platzhalter"
 # Der DB-Klon bringt nur die active_storage_blobs-/-attachments-Records mit,
 # nicht die Dateien. Beide Umgebungen speichern als :local-Disk unter
-# $STORAGE_DIR. Zuerst alles Alte weg: Bis 12/2026 lagen hier vollständige
-# Kopien aller Prod-Dokumente (Atteste, Scans).
-docker exec "$STAGING_API" sh -c "find '$STORAGE_DIR' -mindepth 1 -delete"
+# $STORAGE_DIR (geleert in Schritt 2).
 # Die Liste kommt aus der (schon pseudonymisierten) Staging-DB; die Blob-Keys
 # sind dieselben wie auf Prod. Nur Zeilen mit "KEEP " zählen, Rails-Logzeilen
 # auf stdout fallen so heraus.
@@ -152,9 +177,9 @@ $COMPOSE run --rm -T -e RAILS_ENV=production rails-api-staging \
   bundle exec rails staging:storage_keep_list </dev/null \
   | sed -n 's/^KEEP //p' > "$KEEP_LIST"
 echo "    Echte Dateien zu kopieren: $(wc -l < "$KEEP_LIST")"
-# --ignore-failed-read: Ein Blob, dessen Datei schon auf Prod fehlt, soll den
-# Lauf nicht abbrechen (er bekommt in Schritt 6 keinen Platzhalter, bleibt
-# also wie auf Prod ohne Datei).
+# --ignore-failed-read: Fehlt eine dieser Dateien schon auf Prod, bricht der
+# Lauf nicht ab. Platzhalter gibt es nur für die übrigen Blobs, die Datei
+# fehlt dann wie auf Prod.
 docker exec -i "$PROD_API" tar -C "$STORAGE_DIR" --ignore-failed-read -cf - -T - < "$KEEP_LIST" \
   | docker exec -i "$STAGING_API" tar -C "$STORAGE_DIR" -xf -
 $COMPOSE run --rm -T -e RAILS_ENV=production rails-api-staging \
